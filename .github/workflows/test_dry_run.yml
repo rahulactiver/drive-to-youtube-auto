@@ -1,0 +1,79 @@
+name: Dry-Run Check (No YouTube Upload)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg && ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Dry-Run Drive Scan + FFmpeg Merge Test (No Upload)
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, tempfile
+          import upload
+
+          # 1. Verify Drive access (read-only)
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+          output_ids = [x.strip() for x in upload.DEFAULT_OUTPUT_FOLDER_IDS.split(",") if x.strip()]
+          print("=== DRIVE DRY-RUN (NO UPLOAD / NO WRITES) ===")
+          for oid in output_ids:
+              print(f"\nOutput Folder ID: {oid}")
+              topics = sorted(upload.list_children(drive, oid, mime_type=upload.FOLDER_MIME), key=lambda f: upload.natural_sort_key(f["name"]))
+              for topic in topics:
+                  titems = upload.list_children(drive, topic["id"])
+                  if upload.find_file_by_name(titems, upload.UPLOADED_FILENAME):
+                      print(f"  [SKIP] {topic['name']}: uploaded.txt exists")
+                      continue
+                  clips_dir = upload.find_subfolder(drive, topic["id"], "clips")
+                  if not clips_dir:
+                      print(f"  [SKIP] {topic['name']}: no clips/ folder")
+                      continue
+                  citems = upload.list_children(drive, clips_dir["id"])
+                  clips = [f for f in citems if f["mimeType"] != upload.FOLDER_MIME and (f["mimeType"].startswith("video/") or f["name"].lower().endswith(upload.VIDEO_EXTENSIONS))]
+                  if not clips:
+                      print(f"  [WAIT] {topic['name']}: clips/ is empty")
+                      continue
+                  audio_dir = upload.find_subfolder(drive, topic["id"], "audio")
+                  aitems = upload.list_children(drive, audio_dir["id"]) if audio_dir else []
+                  ready = upload.check_topic_ready(topic["name"], titems, citems, aitems, 2)
+                  print(f"  [{'WOULD_UPLOAD' if ready else 'WAIT'}] {topic['name']}: {len(clips)} clip(s), {len(aitems)} audio item(s)")
+
+          # 2. Verify FFmpeg 2-clip + 2-part mixed audio merge on GitHub runner
+          print("\n=== FFMPEG LIVE MERGE TEST ===")
+          with tempfile.TemporaryDirectory() as tmp:
+              c1, c2 = os.path.join(tmp, "01.mp4"), os.path.join(tmp, "02.mp4")
+              a1, a2 = os.path.join(tmp, "audio_01.m4a"), os.path.join(tmp, "audio_02.mp3")
+              subprocess.run(["ffmpeg","-y","-f","lavfi","-i","color=c=blue:s=320x240:d=1:r=25","-c:v","libx264","-pix_fmt","yuv420p",c1], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["ffmpeg","-y","-f","lavfi","-i","color=c=red:s=320x240:d=1:r=25","-c:v","libx264","-pix_fmt","yuv420p",c2], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["ffmpeg","-y","-f","lavfi","-i","sine=f=440:d=1","-c:a","aac",a1], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["ffmpeg","-y","-f","lavfi","-i","sine=f=880:d=1","-c:a","libmp3lame",a2], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              clips_txt = os.path.join(tmp, "clips.txt")
+              with open(clips_txt, "w") as f:
+                  f.write(f"file '{c1}'\nfile '{c2}'\n")
+              vc, am, out = os.path.join(tmp, "vc.mp4"), os.path.join(tmp, "am.m4a"), os.path.join(tmp, "final.mp4")
+              subprocess.run(["ffmpeg","-y","-f","concat","-safe","0","-i",clips_txt,"-c","copy",vc], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["ffmpeg","-y","-i",a1,"-i",a2,"-filter_complex","[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]","-map","[aout]","-c:a","aac","-b:a","192k",am], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["ffmpeg","-y","-i",vc,"-i",am,"-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-shortest",out], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              assert os.path.exists(out) and os.path.getsize(out) > 1000
+              print(f"FFMPEG_MIXED_MERGE_OK: {os.path.getsize(out)} bytes")
+          PY
