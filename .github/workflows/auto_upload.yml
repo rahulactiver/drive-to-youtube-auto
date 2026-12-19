@@ -1,0 +1,37 @@
+name: Auto Merge and Upload Drive Videos to YouTube
+
+on:
+  schedule:
+    # Runs twice daily at 05:00 and 14:00 UTC (10:30 AM and 07:30 PM IST)
+    # 10:30 AM IST runs safely after Agent 2's daily ~8:00 AM IST Stage 3 render
+    - cron: "0 5,14 * * *"
+  workflow_dispatch:
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify FFmpeg
+        run: ffmpeg -version
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Merge Clips + Audio and Upload to YouTube
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY: ${{ vars.YOUTUBE_PRIVACY || 'private' }}
+          MAX_UPLOADS_PER_RUN: ${{ vars.MAX_UPLOADS_PER_RUN || '2' }}
+          SAVE_MERGED_TO_DRIVE: ${{ vars.SAVE_MERGED_TO_DRIVE || 'true' }}
+          INACTIVITY_WAIT_HOURS: ${{ vars.INACTIVITY_WAIT_HOURS || '2' }}
+        run: python upload.py
