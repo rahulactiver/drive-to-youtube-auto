@@ -1,0 +1,97 @@
+name: One-Time Upload - 01_Kelly_Criterion
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload-kelly:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Upload 01_Kelly_Criterion to YouTube (Private)
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.errors import HttpError
+          import upload
+
+          TOPIC_FOLDER_ID = "1UBwmA99l37jHM7-OrETNxFjrEOjy-Qf_"
+          VIDEO_FILE_ID = "1FhwvhnYmDcFLdTcRMC5BtcnFBpAcziPm"
+          THUMB_FILE_ID = "13P0ctfaMAfRWCmi6le--kCMuaix5FEIa"
+
+          TITLE = "99% लोग ज़्यादा कमाकर भी कंगाल क्यों हो जाते हैं? (एक फॉर्मूला जो सब बदल देगा)"
+          DESCRIPTION = """अगर आपको एक ऐसा सिक्का मिले जो हर बार 60% चांस से जीतता है, तो क्या आप अमीर बन जाएंगे? 2016 की एक असली स्टडी में 61 फाइनेंस प्रोफेशनल्स को यही गेम दिया गया — और हैरानी की बात, 28% लोग पूरी तरह कंगाल हो गए!
+
+          इस वीडियो में हम बिल्कुल आसान हिंदी में समझेंगे The Kelly Criterion — 1956 में Bell Labs के साइंटिस्ट John L. Kelly Jr. का बनाया हुआ वो फॉर्मूला जिसे Edward O. Thorp ने Las Vegas Blackjack से लेकर Wall Street तक इस्तेमाल करके 19 साल तक लगातार 19%+ सालाना रिटर्न कमाया।
+
+          इस वीडियो में आप सीखेंगे:
+          - क्यों All-In जाना (Expected Value का जाल) एक जीतने वाले गेम में भी आपको 0 पर ले आता है
+          - Asymmetry of Loss (+50% और -50% के बाद भी आप 25% घाटे में क्यों रहते हैं)
+          - Kelly Formula (f* = p - q/b) का असली गणित और 20% का जादू
+          - The Kelly Cliff: क्यों 40% दांव लगाने पर 60% जीतने वाले सिक्के में भी 22% नुकसान होता है
+          - Half-Kelly Secret: प्रोफेशनल इन्वेस्टर्स और क्वांट फंड्स हमेशा आधा Kelly क्यों लगाते हैं
+
+          Chapters:
+          0:00 — 60% जीतने वाला सिक्का और 28% कंगाल!
+          0:55 — The All-In Trap (पैसा जुड़ता नहीं, Multiply होता है)
+          1:50 — Asymmetry of Loss (+50% / -50% का छिपा जाल)
+          2:45 — Bell Labs 1956: John Kelly की खोज
+          3:40 — Kelly Formula का आसान गणित (20% = 7.49x)
+          4:35 — The Kelly Cliff: Overbetting कैसे बर्बाद करती है
+          5:30 — Las Vegas से Wall Street: Ed Thorp की कहानी
+          6:20 — असली दुनिया का सीक्रेट: Half-Kelly
+          7:15 — आपकी कमाई और निवेश के लिए सबसे बड़ा सबक
+
+          Sources & References:
+          - Victor Haghani & Richard Dewey (2016), Rational Decision-Making Under Uncertainty: Observed Betting Patterns on a Biased Coin (arXiv:1701.01427)
+          - John L. Kelly Jr. (1956), A New Interpretation of Information Rate, Bell System Technical Journal
+          - Edward O. Thorp, Beat the Dealer & Princeton Newport Partners (1969–1988)
+
+          #KellyCriterion #FinanceMath #PositionSizing #Compounding #HindiExplainer #InvestingMath #MoneyManagement #RiskManagement"""
+
+          # Clean leading indentation on each line
+          DESCRIPTION = "\n".join(line.strip() for line in DESCRIPTION.splitlines()).strip()
+
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+          youtube = upload.build("youtube", "v3", credentials=creds)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              vpath = os.path.join(tmp, "01_Kelly_Criterion_Final.mp4")
+              tpath = os.path.join(tmp, "thumbnail.png")
+              print("Downloading video from Drive...")
+              upload.download_drive_file(drive, VIDEO_FILE_ID, vpath)
+              print("Downloading thumbnail from Drive...")
+              upload.download_drive_file(drive, THUMB_FILE_ID, tpath)
+
+              print(f"Uploading to YouTube (private): {TITLE}")
+              yt_id = upload.upload_to_youtube(youtube, vpath, TITLE, DESCRIPTION, "private")
+              print(f"YOUTUBE_URL=https://youtu.be/{yt_id}")
+
+              try:
+                  youtube.thumbnails().set(
+                      videoId=yt_id,
+                      media_body=MediaFileUpload(tpath),
+                  ).execute()
+                  print("THUMBNAIL_OK=true")
+              except HttpError as err:
+                  print(f"THUMBNAIL_WARNING={err.resp.status}: {err}")
+
+          upload.create_uploaded_marker(drive, TOPIC_FOLDER_ID, yt_id)
+          print("UPLOADED_TXT_OK=true")
+          PY
