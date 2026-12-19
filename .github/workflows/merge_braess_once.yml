@@ -1,0 +1,96 @@
+name: One-Time Merge - Braess_Paradox (Save to Drive Only)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  merge-braess:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg && ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Merge Braess_Paradox Clips + master_audio.mp3 and Save to Drive
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, tempfile
+          import upload
+
+          TOPIC_FOLDER_ID = "1jbwGYPPlhEGqmfFRJZaqgqnufHnwMuE4"
+          CLIPS = [
+              ("01.mp4", "1ZruM1vL_WoRbUMcHL8OK9crryClYf81L"),  # scene_01.mp4
+              ("02.mp4", "1bSOg3qHZsh3eBx6hhr6PRiOPXsSWMEEp"),  # scene_02.mp4
+              ("03.mp4", "1zb8a2y21B4CL2ImTMttFNEntSRgwl8RJ"),  # scene_03_fixed.mp4
+              ("04.mp4", "187pF1_c3RMI1wBxLmyITD9BZeFApVs_D"),  # scene_04_fixed.mp4
+              ("05.mp4", "1GABhM942dpk0bMwC0VX2uyTO11b853c9"),  # scene_05.mp4
+              ("06.mp4", "1bZ69GfGm5bDkawDI2EygO97d3tAoJQru"),  # scene_06.mp4
+              ("07.mp4", "1FAZPPbkxyUUHDPugc6hHy6lTNvqv_7Qk"),  # scene_07_drive_720p.mp4
+              ("08.mp4", "1rnXaLfbhSzuVJ26nhzmGN5XX6cxo58fP"),  # scene_08.mp4
+          ]
+          AUDIO_ID = "14irHnluNkTnIAUtSzOa4zzaq4NKVh6Ox"  # master_audio.mp3
+
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              clips_txt = os.path.join(tmp, "clips.txt")
+              with open(clips_txt, "w", encoding="utf-8") as fh:
+                  for name, fid in CLIPS:
+                      dest = os.path.join(tmp, name)
+                      print(f"Downloading {name}...")
+                      upload.download_drive_file(drive, fid, dest)
+                      fh.write(f"file '{dest}'\n")
+
+              audio_path = os.path.join(tmp, "master_audio.mp3")
+              print("Downloading master_audio.mp3...")
+              upload.download_drive_file(drive, AUDIO_ID, audio_path)
+
+              concat_video = os.path.join(tmp, "concat.mp4")
+              try:
+                  subprocess.run(
+                      ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", clips_txt, "-c", "copy", concat_video],
+                      check=True,
+                  )
+              except subprocess.CalledProcessError:
+                  print("Stream copy failed; re-encoding uniformly to 1280x720...")
+                  inputs = []
+                  vmaps = []
+                  for idx, (name, _) in enumerate(CLIPS):
+                      inputs.extend(["-i", os.path.join(tmp, name)])
+                      vmaps.append(f"[{idx}:v:0]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx}];")
+                  concat_in = "".join(f"[v{i}]" for i in range(len(CLIPS)))
+                  fc = "".join(vmaps) + f"{concat_in}concat=n={len(CLIPS)}:v=1:a=0[vout]"
+                  subprocess.run(
+                      ["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[vout]",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", concat_video],
+                      check=True,
+                  )
+
+              final_path = os.path.join(tmp, "Braess_Paradox.mp4")
+              subprocess.run(
+                  ["ffmpeg", "-y", "-i", concat_video, "-i", audio_path,
+                   "-map", "0:v:0", "-map", "1:a:0",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_path],
+                  check=True,
+              )
+              size_mb = os.path.getsize(final_path) / (1024 * 1024)
+              print(f"MERGED_OK: Braess_Paradox.mp4 ({size_mb:.2f} MB)")
+
+              upload.save_video_to_drive(drive, TOPIC_FOLDER_ID, final_path, "Braess_Paradox.mp4")
+              print("DRIVE_SAVE_OK=true")
+          PY
