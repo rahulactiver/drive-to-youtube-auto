@@ -1,0 +1,133 @@
+name: One-Time Upload - 02_Rule_of_72_and_Real_Inflation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload-rule72:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pillow
+
+      - name: Upload 02_Rule_of_72_and_Real_Inflation (Private, Scheduled 24 Dec 3PM IST)
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from PIL import Image
+          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.errors import HttpError
+          import upload
+
+          TOPIC_FOLDER_ID = "1TKf3hRTXjerxd13HW6CEaqXO_N5EuT5X"
+          DONE_NAME = "[DONE] 02_Rule_of_72_and_Real_Inflation"
+          VIDEO_FILE_ID = "11d3XM4jy-3ZlEH_Y4pbFRdsqmLAbI-z6"
+          THUMB_FILE_ID = "1XnsfapzryDKPvvcegCzP8_8hz12hl94L"
+          PUBLISH_AT = "2026-12-24T09:30:00Z"  # 24 Dec 2026, 3:00 PM IST
+
+          TITLE = "आपके बैंक में रखा पैसा हर साल चुपचाप आधा हो रहा है — असली गणित देखो! (Rule of 72 & Real Inflation)"
+          DESCRIPTION = """क्या बैंक बैलेंस देखकर आपको लगता है कि आपका पैसा सुरक्षित है? असलियत इससे बिल्कुल अलग है। इस वीडियो में हम समझेंगे पैसे का असली गणित — "Rule of 72" और "Real Inflation" के लेंस से।
+
+          जानिए इस वीडियो में:
+          - The Bank Balance Illusion: 2.50% Savings Account में ₹1,00,000 रखकर भी 6% inflation के बाद 20 साल में असली Purchasing Power सिर्फ ₹51,093 क्यों रह जाती है
+          - 1494 Venice Origin: Luca Pacioli का 500 साल पुराना Rule of 72 — Doubling Clock और Halving Clock
+          - The Fisher Equation & Tax Trap: 30% Tax Slab में 7.0% FD असल में 6.0% Inflation के सामने -1.43% Real Return क्यों देती है
+          - The Hidden Monster: भारत में 12%–13% Medical Inflation का मतलब इलाज का खर्च हर ~6 साल में दोगुना
+          - The 3-Second Mental Shield: Safety Buckets और Growth Buckets को अलग करने का आसान नियम
+
+          TIMESTAMPS:
+          0:00 The Bank Balance Illusion (₹1,00,000 vs ₹51,093 Real Value)
+          0:45 1494 Venice & Luca Pacioli's Rule of 72 (Doubling & Halving Clock)
+          1:40 Why 72 (and Not 69.3)? Exact Math & 12 Divisors
+          2:34 India's Real 25-Year Proof (World Bank CPI 6.00% + RBI Bulletin)
+          3:51 Irving Fisher & The Bank FD + 30% Tax Trap (-1.43% Real Return)
+          5:05 The Hidden Monster: 12%–13% Medical Inflation in India
+          6:18 20-Year Real Wealth Race (Cash vs Savings vs FD vs Equity)
+          7:18 The 3-Second Mental Shield (Safety vs Growth Buckets)
+
+          Disclaimer: This video is for educational and informational purposes only and is not financial or investment advice.
+
+          #RuleOf72 #InflationIndia #PersonalFinanceHindi #BankFD #FisherEquation #MedicalInflation #FinancialLiteracyIndia #MoneyMath"""
+
+          TITLE = TITLE.replace("<", "").replace(">", "")[:100]
+          DESCRIPTION = "\n".join(line.strip() for line in DESCRIPTION.splitlines()).strip()
+          DESCRIPTION = DESCRIPTION.replace("<", "").replace(">", "")[:5000]
+
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+          youtube = upload.build("youtube", "v3", credentials=creds)
+
+          existing = upload.list_children(drive, TOPIC_FOLDER_ID)
+          if upload.find_file_by_name(existing, "uploaded.txt"):
+              print("[SKIP] uploaded.txt already exists.")
+              raise SystemExit(0)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              vpath = os.path.join(tmp, "02_Rule_of_72_and_Real_Inflation_FINAL.mp4")
+              raw_tpath = os.path.join(tmp, "thumb_raw.png")
+              opt_tpath = os.path.join(tmp, "thumb_opt.jpg")
+
+              print("Downloading video from Drive...")
+              upload.download_drive_file(drive, VIDEO_FILE_ID, vpath)
+              print("Downloading thumbnail from Drive...")
+              upload.download_drive_file(drive, THUMB_FILE_ID, raw_tpath)
+
+              final_tpath = raw_tpath
+              if os.path.getsize(raw_tpath) > 1_900_000:
+                  img = Image.open(raw_tpath).convert("RGB")
+                  img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+                  img.save(opt_tpath, "JPEG", quality=90, optimize=True)
+                  final_tpath = opt_tpath
+
+              print(f"Uploading to YouTube (private, scheduled {PUBLISH_AT}): {TITLE}")
+              body = {
+                  "snippet": {
+                      "title": TITLE,
+                      "description": DESCRIPTION,
+                      "categoryId": "27",
+                  },
+                  "status": {
+                      "privacyStatus": "private",
+                      "publishAt": PUBLISH_AT,
+                      "selfDeclaredMadeForKids": False,
+                  },
+              }
+              media = MediaFileUpload(vpath, chunksize=10 * 1024 * 1024, resumable=True)
+              req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+              resp = None
+              while resp is None:
+                  status, resp = req.next_chunk()
+                  if status:
+                      print(f"  Upload progress: {int(status.progress() * 100)}%")
+              yt_id = resp["id"]
+              print(f"YOUTUBE_URL=https://youtu.be/{yt_id}")
+
+              try:
+                  youtube.thumbnails().set(
+                      videoId=yt_id,
+                      media_body=MediaFileUpload(final_tpath),
+                  ).execute()
+                  print("THUMBNAIL_OK=true")
+              except HttpError as err:
+                  print(f"THUMBNAIL_WARNING={err.resp.status}: {err}")
+
+          upload.create_uploaded_marker(drive, TOPIC_FOLDER_ID, yt_id)
+          drive.files().update(
+              fileId=TOPIC_FOLDER_ID,
+              body={"name": DONE_NAME},
+              supportsAllDrives=True,
+          ).execute()
+          print(f"MARKED_DONE={DONE_NAME}")
+          PY
