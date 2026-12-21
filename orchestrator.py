@@ -282,14 +282,30 @@ def parse_metadata(raw_text: str, fallback_title: str) -> Tuple[str, str]:
     return title[:100], rest[:5000]
 
 
+def _default_oauth_json_from_env() -> str:
+    """Build OAuth JSON string from existing GOOGLE_* repo secrets if per-account creds aren't set."""
+    cid = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    csec = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+    rtok = os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip()
+    if cid and csec and rtok:
+        return json.dumps({
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": rtok,
+            "token_uri": "https://oauth2.googleapis.com/token",
+        })
+    return ""
+
+
 def load_accounts(force_account: str) -> list[AccountConfig]:
     accounts: list[AccountConfig] = []
+    fallback_creds = _default_oauth_json_from_env()
     for idx in (1, 2):
         folder_id = os.environ.get(f"ACCOUNT{idx}_OUTPUT_FOLDER_ID", "").strip()
-        creds_json = os.environ.get(f"ACCOUNT{idx}_DRIVE_CREDENTIALS", "").strip()
+        creds_json = os.environ.get(f"ACCOUNT{idx}_DRIVE_CREDENTIALS", "").strip() or fallback_creds
         if folder_id and creds_json:
             accounts.append(AccountConfig(label=f"account{idx}", folder_id=folder_id, credentials_json=creds_json))
-        elif folder_id or creds_json:
+        elif folder_id or os.environ.get(f"ACCOUNT{idx}_DRIVE_CREDENTIALS", "").strip():
             log(f"[WARN] account{idx} is only partially configured (missing folder ID or credentials); skipping.")
 
     force = (force_account or "auto").strip().lower()
