@@ -17,8 +17,10 @@ import re
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
+
+from PIL import Image
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -330,17 +332,59 @@ def save_video_to_drive(drive, topic_folder_id: str, local_video: str, filename:
     print(f"  Saved merged video to Drive: final_video/{filename}")
 
 
-def upload_to_youtube(youtube, video_path: str, title: str, description: str, privacy: str) -> str:
-    """Upload video to YouTube using resumable upload with retries."""
+def get_next_day_publish_at_utc(slot_hhmm: str, tz_offset_hours: float = 5.5) -> str:
+    """Return RFC3339 UTC timestamp for tomorrow at slot_hhmm (e.g. '05:00' or '15:00') in IST."""
+    local_tz = timezone(timedelta(hours=tz_offset_hours))
+    now_local = datetime.now(local_tz)
+    tomorrow = (now_local + timedelta(days=1)).date()
+    hour_str, minute_str = slot_hhmm.strip().split(":", 1)
+    target_local = datetime(
+        tomorrow.year,
+        tomorrow.month,
+        tomorrow.day,
+        int(hour_str),
+        int(minute_str),
+        tzinfo=local_tz,
+    )
+    return target_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prepare_thumbnail(src_path: str, out_path: str, max_bytes: int = 1_900_000) -> str:
+    """Ensure thumbnail stays under YouTube's 2MB upload limit."""
+    if os.path.getsize(src_path) <= max_bytes:
+        return src_path
+    img = Image.open(src_path).convert("RGB")
+    img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+    for quality in (92, 85, 78, 70):
+        img.save(out_path, "JPEG", quality=quality, optimize=True)
+        if os.path.getsize(out_path) <= max_bytes:
+            print(f"  Compressed thumbnail to {os.path.getsize(out_path)} bytes (JPEG q={quality})")
+            return out_path
+    return out_path
+
+
+def upload_to_youtube(
+    youtube,
+    video_path: str,
+    title: str,
+    description: str,
+    privacy: str,
+    publish_at: Optional[str] = None,
+) -> str:
+    """Upload video to YouTube using resumable upload with retries and optional scheduling."""
+    status_body = {
+        "privacyStatus": "private" if publish_at else privacy,
+        "selfDeclaredMadeForKids": False,
+    }
+    if publish_at:
+        status_body["publishAt"] = publish_at
     body = {
         "snippet": {
             "title": title,
             "description": description,
             "categoryId": "27",
         },
-        "status": {
-            "privacyStatus": privacy,
-        },
+        "status": status_body,
     }
     media = MediaFileUpload(video_path, chunksize=10 * 1024 * 1024, resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
@@ -399,6 +443,8 @@ def main() -> None:
     max_uploads = int(os.environ.get("MAX_UPLOADS_PER_RUN", "2"))
     save_merged = os.environ.get("SAVE_MERGED_TO_DRIVE", "true").strip().lower() == "true"
     inactivity_wait_hours = float(os.environ.get("INACTIVITY_WAIT_HOURS", "2"))
+    schedule_slots_raw = os.environ.get("AUTO_SCHEDULE_SLOTS_IST", "05:00,15:00").strip()
+    schedule_slots = [s.strip() for s in schedule_slots_raw.split(",") if s.strip()]
 
     creds = get_credentials()
     drive = build("drive", "v3", credentials=creds)
@@ -473,17 +519,25 @@ def main() -> None:
                     if save_merged:
                         save_video_to_drive(drive, topic["id"], local_video, f"{topic_name}.mp4")
 
-                    youtube_id = upload_to_youtube(youtube, local_video, title, description, privacy)
+                    publish_at = None
+                    if schedule_slots:
+                        slot = schedule_slots[min(uploaded_count, len(schedule_slots) - 1)]
+                        publish_at = get_next_day_publish_at_utc(slot)
+                        print(f"  Scheduled publish time: {slot} IST tomorrow ({publish_at})")
+
+                    youtube_id = upload_to_youtube(youtube, local_video, title, description, privacy, publish_at=publish_at)
                     print(f"  Uploaded YouTube video: https://youtu.be/{youtube_id}")
 
                     if thumb_file:
                         thumb_ext = os.path.splitext(thumb_file["name"])[1] or ".png"
                         local_thumb = os.path.join(tmpdir, f"thumb{thumb_ext}")
+                        opt_thumb = os.path.join(tmpdir, "thumb_opt.jpg")
                         download_drive_file(drive, thumb_file["id"], local_thumb)
+                        final_thumb = prepare_thumbnail(local_thumb, opt_thumb)
                         try:
                             youtube.thumbnails().set(
                                 videoId=youtube_id,
-                                media_body=MediaFileUpload(local_thumb),
+                                media_body=MediaFileUpload(final_thumb),
                             ).execute()
                             print("  Thumbnail set successfully.")
                         except HttpError as err:

@@ -2,9 +2,8 @@ name: Auto Merge and Upload Drive Videos to YouTube
 
 on:
   schedule:
-    # Runs twice daily at 05:00 and 14:00 UTC (10:30 AM and 07:30 PM IST)
-    # 10:30 AM IST runs safely after Agent 2's daily ~8:00 AM IST Stage 3 render
-    - cron: "0 5,14 * * *"
+    # Runs once daily at 16:30 UTC (10:00 PM IST)
+    - cron: "30 16 * * *"
   workflow_dispatch:
 
 jobs:
@@ -34,4 +33,5 @@ jobs:
           MAX_UPLOADS_PER_RUN: ${{ vars.MAX_UPLOADS_PER_RUN || '2' }}
           SAVE_MERGED_TO_DRIVE: ${{ vars.SAVE_MERGED_TO_DRIVE || 'true' }}
           INACTIVITY_WAIT_HOURS: ${{ vars.INACTIVITY_WAIT_HOURS || '2' }}
+          AUTO_SCHEDULE_SLOTS_IST: ${{ vars.AUTO_SCHEDULE_SLOTS_IST || '05:00,15:00' }}
         run: python upload.py
