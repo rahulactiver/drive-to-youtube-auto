@@ -116,7 +116,10 @@ def compute_publish_at_utc(slot: str, now_ist: Optional[datetime] = None) -> Tup
 
 def build_drive_service(raw_json: str):
     """Build Google Drive v3 client from either OAuth2 user JSON or Service Account JSON."""
-    data = json.loads(raw_json)
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError as err:
+        raise ValueError(f"Drive credentials secret is not valid JSON: {err}") from err
     if data.get("type") == "service_account":
         creds = service_account.Credentials.from_service_account_info(data, scopes=DRIVE_SCOPES)
     else:
@@ -218,15 +221,32 @@ def find_item_ci(items: list[dict], name: str, folder_only: bool = False, file_o
     return None
 
 
-def download_file(drive, file_id: str, dest_path: Path) -> None:
-    req = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
-    with open(dest_path, "wb") as fh:
-        downloader = MediaIoBaseDownload(fh, req, chunksize=10 * 1024 * 1024)
-        done = False
-        while not done:
-            status, done = downloader.next_chunk()
-            if status:
-                log(f"  Download {dest_path.name}: {int(status.progress() * 100)}%")
+def download_file(drive, file_id: str, dest_path: Path, max_retries: int = 3) -> None:
+    for attempt in range(max_retries + 1):
+        try:
+            req = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+            with open(dest_path, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, req, chunksize=10 * 1024 * 1024)
+                done = False
+                while not done:
+                    status, done = downloader.next_chunk()
+                    if status:
+                        log(f"  Download {dest_path.name}: {int(status.progress() * 100)}%")
+            return
+        except HttpError as err:
+            if err.resp.status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                wait = 2 ** (attempt + 1)
+                log(f"  Transient HTTP {err.resp.status} downloading {dest_path.name}; retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+        except (ConnectionError, OSError):
+            if attempt < max_retries:
+                wait = 2 ** (attempt + 1)
+                log(f"  Connection error downloading {dest_path.name}; retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
 
 
 def read_text_file(drive, file_item: dict) -> str:
@@ -239,7 +259,7 @@ def read_text_file(drive, file_item: dict) -> str:
     done = False
     while not done:
         _, done = downloader.next_chunk()
-    return buf.getvalue().decode("utf-8", errors="replace").strip()
+    return buf.getvalue().decode("utf-8-sig", errors="replace").strip()
 
 
 def parse_metadata(raw_text: str, fallback_title: str) -> Tuple[str, str]:
@@ -393,11 +413,13 @@ def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
         part_paths.append(local_part)
 
     inputs: list[str] = []
+    filter_parts: list[str] = []
     filter_refs: list[str] = []
     for idx, part in enumerate(part_paths):
         inputs.extend(["-i", str(part)])
-        filter_refs.append(f"[{idx}:a:0]")
-    filter_complex = f"{''.join(filter_refs)}concat=n={len(part_paths)}:v=0:a=1[aout]"
+        filter_parts.append(f"[{idx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]")
+        filter_refs.append(f"[a{idx}]")
+    filter_complex = ";".join(filter_parts) + f";{''.join(filter_refs)}concat=n={len(part_paths)}:v=0:a=1[aout]"
     subprocess.run(
         ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", str(master_out)],
         check=True,
@@ -586,32 +608,38 @@ def main() -> int:
         video_path = work_dir / "video.mp4"
         verify_video_with_ffprobe(video_path)
 
-        if save_to_drive:
-            upload_final_video_to_drive(selected.drive, selected.topic_id, video_path, f"{selected.topic_name}.mp4")
-
         log(f"Uploading to YouTube (private, publishAt={publish_at_ist}): {title}")
         yt_id = upload_to_youtube(youtube, video_path, title, description, publish_at_utc)
         log(f"YOUTUBE_URL=https://youtu.be/{yt_id}")
+
+        # Immediately write uploaded.txt before optional steps so a thumbnail/backup failure
+        # can NEVER cause a duplicate YouTube upload on the next run.
+        create_uploaded_marker(selected.drive, selected.topic_id, yt_id, publish_at_utc, slot)
 
         if selected.thumbnail_file:
             thumb_ext = Path(selected.thumbnail_file["name"]).suffix or ".png"
             thumb_path = tmp_dir / f"thumbnail{thumb_ext}"
             log(f"Downloading ready thumbnail ({selected.thumbnail_file['name']}) and uploading as-is...")
-            download_file(selected.drive, selected.thumbnail_file["id"], thumb_path)
-            if thumb_path.stat().st_size > 2 * 1024 * 1024:
-                log(f"[WARN] thumbnail exceeds 2MB ({thumb_path.stat().st_size} bytes); uploading as-is may be rejected by YouTube.")
             try:
+                download_file(selected.drive, selected.thumbnail_file["id"], thumb_path)
+                if thumb_path.stat().st_size > 2 * 1024 * 1024:
+                    log(f"[WARN] thumbnail exceeds 2MB ({thumb_path.stat().st_size} bytes); uploading as-is may be rejected by YouTube.")
                 youtube.thumbnails().set(
                     videoId=yt_id,
                     media_body=MediaFileUpload(str(thumb_path)),
                 ).execute()
                 log("THUMBNAIL_OK=true")
-            except HttpError as err:
-                log(f"THUMBNAIL_WARNING={err.resp.status}: {err}")
+            except Exception as err:
+                log(f"THUMBNAIL_WARNING={err}")
         else:
             log("[WARN] No thumbnail.png found in topic folder.")
 
-    create_uploaded_marker(selected.drive, selected.topic_id, yt_id, publish_at_utc, slot)
+        if save_to_drive:
+            try:
+                upload_final_video_to_drive(selected.drive, selected.topic_id, video_path, f"{selected.topic_name}.mp4")
+            except Exception as err:
+                log(f"[WARN] Could not save backup video.mp4 to Drive final_video/: {err}")
+
     log(f"SUCCESS: {selected.account.label}/{selected.topic_name} -> https://youtu.be/{yt_id} (scheduled {publish_at_ist})")
     return 0
 

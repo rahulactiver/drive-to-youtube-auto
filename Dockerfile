@@ -31,7 +31,8 @@ WORKDIR /app
 
 COPY docker-requirements.txt /app/docker-requirements.txt
 RUN pip install --upgrade pip \
-    && pip install -r /app/docker-requirements.txt
+    && pip install -r /app/docker-requirements.txt \
+    && python -c "import cairo, PIL, numpy, weasyprint, manim; print('Locked imports OK:', cairo.version, PIL.__version__, numpy.__version__, weasyprint.__version__, manim.__version__)"
 
 COPY orchestrator.py /app/orchestrator.py
 
