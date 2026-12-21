@@ -1,0 +1,126 @@
+name: One-Time Upload - Braess_Paradox
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload-braess:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pillow
+
+      - name: Upload Braess_Paradox (Private, Scheduled 25 Dec 3PM IST)
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.errors import HttpError
+          import upload
+
+          TOPIC_FOLDER_ID = "1jbwGYPPlhEGqmfFRJZaqgqnufHnwMuE4"
+          DONE_NAME = "[DONE] Braess_Paradox"
+          VIDEO_FILE_ID = "19LteJggc2trITkPbZtNQF9TP0UJ4tqUe"
+          THUMB_FILE_ID = "1Dnl6LGUXv0Fy11e1AB4bZ1cIlTs9P67F"
+          PUBLISH_AT = "2026-12-25T09:30:00Z"  # 25 Dec 2026, 3:00 PM IST
+
+          TITLE = "नई सड़क बनाने से ट्रैफ़िक और ज़्यादा क्यों बढ़ता है? | Braess's Paradox Explained"
+          DESCRIPTION = """हर बार ट्रैफ़िक जाम देखकर एक ही ख्याल आता है — "सरकार एक नई सड़क या फ्लाईओवर क्यों नहीं बना देती?"
+
+          लेकिन 1968 में जर्मन गणितज्ञ Dietrich Braess ने साबित किया कि कई बार एक नई, सुपरफ़ास्ट सड़क जोड़ने से शहर का ट्रैफ़िक कम होने के बजाय और ज़्यादा ख़राब हो जाता है — इतना कि हर ड्राइवर को रोज़ +15 मिनट ज़्यादा लगते हैं!
+
+          इस वीडियो में आसान भाषा और 60fps विज़ुअल सिमुलेशन से समझें:
+          - 4,000 ड्राइवर्स वाला क्लासिक 65 → 80 मिनट ट्रैफ़िक ट्रैप
+          - Game Theory और Nash Equilibrium हमें अकेले सही फ़ैसला लेने से क्यों रोकते हैं
+          - Seoul (Cheonggyecheon), Stuttgart और New York City के असली सबूत जहाँ सड़क बंद करने/हटाने से ट्रैफ़िक तेज़ हो गया!
+
+          Chapters:
+          00:00 — The Impossible Hook (More Roads = More Jam?)
+          00:32 — 1968 Discovery: Dietrich Braess
+          01:04 — The 4,000 Drivers Setup (65 Min Equilibrium)
+          01:45 — The Magic Shortcut Bait (40 Min)
+          02:21 — The Domino Trap (65 → 85 → 80 Min)
+          03:06 — Nash Equilibrium & The 4/3 Bound
+          03:44 — Real-World Proof: Seoul, Stuttgart & NYC
+          04:22 — Beyond Roads & Final Takeaway
+
+          Sources:
+          - Dietrich Braess (1968), On a Paradox of Traffic Planning
+          - Cornell University INFO 2040 — Seoul & 42nd Street
+
+          #BraessParadox #MathParadox #GameTheory #TrafficJam #HindiExplainer #NashEquilibrium #VisualMath"""
+
+          TITLE = TITLE.replace("<", "").replace(">", "")[:100]
+          DESCRIPTION = "\n".join(line.strip() for line in DESCRIPTION.splitlines()).strip()
+          DESCRIPTION = DESCRIPTION.replace("<", "").replace(">", "")[:5000]
+
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+          youtube = upload.build("youtube", "v3", credentials=creds)
+
+          existing = upload.list_children(drive, TOPIC_FOLDER_ID)
+          if upload.find_file_by_name(existing, "uploaded.txt"):
+              print("[SKIP] uploaded.txt already exists.")
+              raise SystemExit(0)
+
+          with tempfile.TemporaryDirectory() as tmp:
+              vpath = os.path.join(tmp, "Braess_Paradox.mp4")
+              tpath = os.path.join(tmp, "Braess_Paradox_Thumbnail_v2.png")
+
+              print("Downloading video from Drive...")
+              upload.download_drive_file(drive, VIDEO_FILE_ID, vpath)
+              print("Downloading thumbnail from Drive...")
+              upload.download_drive_file(drive, THUMB_FILE_ID, tpath)
+
+              print(f"Uploading to YouTube (private, scheduled {PUBLISH_AT}): {TITLE}")
+              body = {
+                  "snippet": {
+                      "title": TITLE,
+                      "description": DESCRIPTION,
+                      "categoryId": "27",
+                  },
+                  "status": {
+                      "privacyStatus": "private",
+                      "publishAt": PUBLISH_AT,
+                      "selfDeclaredMadeForKids": False,
+                  },
+              }
+              media = MediaFileUpload(vpath, chunksize=10 * 1024 * 1024, resumable=True)
+              req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+              resp = None
+              while resp is None:
+                  status, resp = req.next_chunk()
+                  if status:
+                      print(f"  Upload progress: {int(status.progress() * 100)}%")
+              yt_id = resp["id"]
+              print(f"YOUTUBE_URL=https://youtu.be/{yt_id}")
+
+              try:
+                  youtube.thumbnails().set(
+                      videoId=yt_id,
+                      media_body=MediaFileUpload(tpath),
+                  ).execute()
+                  print("THUMBNAIL_OK=true")
+              except HttpError as err:
+                  print(f"THUMBNAIL_WARNING={err.resp.status}: {err}")
+
+          upload.create_uploaded_marker(drive, TOPIC_FOLDER_ID, yt_id)
+          drive.files().update(
+              fileId=TOPIC_FOLDER_ID,
+              body={"name": DONE_NAME},
+              supportsAllDrives=True,
+          ).execute()
+          print(f"MARKED_DONE={DONE_NAME}")
+          PY
