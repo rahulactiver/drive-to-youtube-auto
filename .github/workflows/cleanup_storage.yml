@@ -1,0 +1,89 @@
+name: Daily GitHub Storage Cleanup (Older Than 1 Day)
+
+on:
+  schedule:
+    # Runs once daily at 20:00 UTC (01:30 AM IST)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  packages: write
+
+jobs:
+  cleanup-storage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete GitHub Actions artifacts older than 1 day
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["REPO"]
+          cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+
+          out = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/artifacts?per_page=100"],
+              text=True,
+          )
+          data = json.loads(out)
+          deleted = 0
+          for art in data.get("artifacts", []):
+              created = datetime.fromisoformat(art["created_at"].replace("Z", "+00:00"))
+              if created < cutoff:
+                  subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/artifacts/{art['id']}"],
+                      check=True,
+                  )
+                  print(f"Deleted artifact: {art['name']} ({art['id']})")
+                  deleted += 1
+          print(f"Artifacts cleanup complete. Deleted: {deleted}")
+          PY
+
+      - name: Delete GitHub Actions caches older than 1 day
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["REPO"]
+          cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+
+          out = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/caches?per_page=100"],
+              text=True,
+          )
+          data = json.loads(out)
+          deleted = 0
+          for cache in data.get("actions_caches", []):
+              last_used = cache.get("last_accessed_at") or cache.get("created_at")
+              if not last_used:
+                  continue
+              ts = datetime.fromisoformat(last_used.replace("Z", "+00:00"))
+              if ts < cutoff:
+                  subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cache['id']}"],
+                      check=True,
+                  )
+                  print(f"Deleted cache: {cache['key']} ({cache['id']})")
+                  deleted += 1
+          print(f"Caches cleanup complete. Deleted: {deleted}")
+          PY
+
+      - name: Delete untagged old GHCR Docker image versions (> 1 day)
+        uses: actions/delete-package-versions@v5
+        continue-on-error: true
+        with:
+          package-name: manim-render-pipeline
+          package-type: container
+          delete-only-untagged-versions: "true"
+          min-versions-to-keep: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
