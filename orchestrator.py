@@ -51,6 +51,8 @@ AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg")
 
 READY_FILENAME = "ready.txt"
 UPLOADED_FILENAME = "uploaded.txt"
+SCHEDULE_LOG_FILENAME = "schedule_log.json"
+PUBLISH_SLOTS_IST = ((5, 0), (15, 0))  # 2 videos/day: 05:00 AM IST and 03:00 PM IST
 CODE_PACK_FILENAMES = ("code_pack.zip", "stage2_code_pack.zip")
 METADATA_FILENAME = "metadata.txt"
 THUMBNAIL_NAMES = ("thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg")
@@ -96,6 +98,92 @@ def resolve_slot(raw_slot: str) -> str:
         return slot
     now_ist = datetime.now(IST)
     return "morning_10am" if now_ist.hour < 15 else "evening_8pm"
+
+
+def compute_next_free_publish_at_utc(
+    preferred_slot: str,
+    booked_utc: set[str],
+    now_ist: Optional[datetime] = None,
+    max_days_ahead: int = 365,
+) -> Tuple[str, str]:
+    """Return the earliest FREE (publishAt_utc_iso_Z, human_ist) across 05:00 AM & 03:00 PM IST slots."""
+    ref = now_ist.astimezone(IST) if now_ist else datetime.now(IST)
+    start_date = (ref + timedelta(days=1)).date()
+
+    first_day_slots = PUBLISH_SLOTS_IST if preferred_slot != "evening_8pm" else ((15, 0),)
+    for day_offset in range(max_days_ahead):
+        d = start_date + timedelta(days=day_offset)
+        slots_today = first_day_slots if day_offset == 0 else PUBLISH_SLOTS_IST
+        for hour, minute in slots_today:
+            target_ist = datetime(d.year, d.month, d.day, hour, minute, tzinfo=IST)
+            target_utc = target_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if target_utc not in booked_utc:
+                return target_utc, target_ist.strftime("%Y-%m-%d %I:%M %p IST")
+
+    return compute_publish_at_utc(preferred_slot, ref)
+
+
+def _extract_publish_at_from_text(text: str) -> Optional[str]:
+    match = re.search(r"publishAt\s*=\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", text)
+    return match.group(1) if match else None
+
+
+def load_booked_slots(primary_drive, primary_folder_id: str) -> Tuple[set[str], list[dict], Optional[dict]]:
+    """Read schedule_log.json from primary output folder; return (booked_utc_set, entries, file_item)."""
+    items = list_children(primary_drive, primary_folder_id)
+    log_file = find_item_ci(items, SCHEDULE_LOG_FILENAME, file_only=True)
+    if not log_file:
+        return set(), [], None
+    try:
+        raw = read_text_file(primary_drive, log_file)
+        entries = json.loads(raw)
+        if not isinstance(entries, list):
+            return set(), [], log_file
+    except Exception as err:
+        log(f"[WARN] Could not parse {SCHEDULE_LOG_FILENAME}: {err}; starting fresh list.")
+        return set(), [], log_file
+
+    booked = {
+        e["publish_at_utc"]
+        for e in entries
+        if isinstance(e, dict) and isinstance(e.get("publish_at_utc"), str)
+    }
+    return booked, entries, log_file
+
+
+def save_booked_slot(
+    primary_drive,
+    primary_folder_id: str,
+    entries: list[dict],
+    existing_file: Optional[dict],
+    new_entry: dict,
+) -> None:
+    """Persist updated schedule_log.json on Drive."""
+    updated = [*entries, new_entry]
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+        json.dump(updated, tmp, indent=2, ensure_ascii=False)
+        tmp_path = Path(tmp.name)
+    try:
+        media = MediaFileUpload(str(tmp_path), mimetype="application/json")
+        if existing_file:
+            req = primary_drive.files().update(
+                fileId=existing_file["id"],
+                media_body=media,
+                fields="id",
+                supportsAllDrives=True,
+            )
+            execute_with_retry(req, "update_schedule_log")
+        else:
+            req = primary_drive.files().create(
+                body={"name": SCHEDULE_LOG_FILENAME, "parents": [primary_folder_id]},
+                media_body=media,
+                fields="id",
+                supportsAllDrives=True,
+            )
+            execute_with_retry(req, "create_schedule_log")
+        log(f"Updated {SCHEDULE_LOG_FILENAME} with slot {new_entry['publish_at_ist']}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def compute_publish_at_utc(slot: str, now_ist: Optional[datetime] = None) -> Tuple[str, str]:
@@ -577,10 +665,10 @@ def main() -> int:
     slot = resolve_slot(os.environ.get("RUN_SLOT", "auto"))
     force_account = os.environ.get("FORCE_ACCOUNT", "auto")
     save_to_drive = os.environ.get("SAVE_VIDEO_TO_DRIVE", "true").strip().lower() == "true"
-    publish_at_utc, publish_at_ist = compute_publish_at_utc(slot)
 
-    log(f"Starting run | slot={slot} | force_account={force_account} | target publishAt={publish_at_ist} ({publish_at_utc})")
+    log(f"Starting run | slot={slot} | force_account={force_account} | daily_cap=2 (05:00 AM & 03:00 PM IST)")
 
+    all_accounts = load_accounts("auto")
     accounts = load_accounts(force_account)
     if not accounts:
         log("No configured Drive accounts matched FORCE_ACCOUNT. Exiting cleanly.")
@@ -590,6 +678,29 @@ def main() -> int:
     if not selected:
         log("No ready topics found in either account.")
         return 0
+
+    # Zero-overlap scheduling: load booked slots from primary folder's schedule_log.json
+    # and compute the earliest FREE 05:00 AM / 03:00 PM IST slot.
+    primary_account = all_accounts[0] if all_accounts else selected.account
+    primary_drive = selected.drive if primary_account.folder_id == selected.account.folder_id else build_drive_service(primary_account.credentials_json)
+    booked_utc, schedule_entries, schedule_log_file = load_booked_slots(primary_drive, primary_account.folder_id)
+
+    # Also merge any publishAt= entries from uploaded.txt across configured accounts (self-healing).
+    for acc in all_accounts:
+        acc_drive = selected.drive if acc.folder_id == selected.account.folder_id else build_drive_service(acc.credentials_json)
+        for folder in list_children(acc_drive, acc.folder_id, mime_type=FOLDER_MIME):
+            up_file = find_item_ci(list_children(acc_drive, folder["id"]), UPLOADED_FILENAME, file_only=True)
+            if not up_file:
+                continue
+            try:
+                pub = _extract_publish_at_from_text(read_text_file(acc_drive, up_file))
+                if pub:
+                    booked_utc.add(pub)
+            except Exception:
+                pass
+
+    publish_at_utc, publish_at_ist = compute_next_free_publish_at_utc(slot, booked_utc)
+    log(f"Assigned next FREE publishAt slot: {publish_at_ist} ({publish_at_utc}) | booked_count={len(booked_utc)}")
 
     fallback_title = selected.topic_name.replace("_", " ").strip()
     if selected.metadata_file:
@@ -636,6 +747,23 @@ def main() -> int:
         # Immediately write uploaded.txt before optional steps so a thumbnail/backup failure
         # can NEVER cause a duplicate YouTube upload on the next run.
         create_uploaded_marker(selected.drive, selected.topic_id, yt_id, publish_at_utc, slot)
+        try:
+            save_booked_slot(
+                primary_drive,
+                primary_account.folder_id,
+                schedule_entries,
+                schedule_log_file,
+                {
+                    "topic": selected.topic_name,
+                    "account": selected.account.label,
+                    "youtube_url": f"https://youtu.be/{yt_id}",
+                    "publish_at_utc": publish_at_utc,
+                    "publish_at_ist": publish_at_ist,
+                    "slot": slot,
+                },
+            )
+        except Exception as err:
+            log(f"[WARN] Could not update {SCHEDULE_LOG_FILENAME}: {err}")
 
         if selected.thumbnail_file:
             thumb_ext = Path(selected.thumbnail_file["name"]).suffix or ".png"
