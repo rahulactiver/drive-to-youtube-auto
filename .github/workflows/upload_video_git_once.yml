@@ -1,0 +1,198 @@
+name: One-Time Upload - Video git (3 Videos)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload-video-git:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt pillow
+
+      - name: Upload 3 Videos from Video git as Private and Mark DONE
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from PIL import Image
+          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.errors import HttpError
+          import upload
+
+          VIDEOS = [
+              {
+                  "key": "Buffering_Ka_Rahasya",
+                  "publish_at": "2026-12-21T09:30:00Z",  # 21 Dec 2026, 3:00 PM IST
+                  "topic_folder_id": "1pl_p3jM-q-LIYVIb8M72Nxp6rN6RXp7p",
+                  "done_name": "[DONE] Buffering_Ka_Rahasya",
+                  "video_file_id": "14shoHdI-M0mYOrmC7AocYIY9BvapI-CI",
+                  "video_filename": "Buffering_Ka_Rahasya_1080p60_FinalMix.mp4",
+                  "thumb_file_id": "1fuZPLByVqskcXOGRuco1xxo2ygQGBrQS",
+                  "title": "रात के 11 बजे सुरंग में सिग्नल 0... फिर भी 4K वीडियो क्यों नहीं रुका? | बफरिंग का रहस्य",
+                  "description": """रात के 11 बजे, तेज़ चलती ट्रेन और सामने अँधेरी सुरंग—सिग्नल लगभग ज़ीरो हो जाता है, फिर भी आपके फोन पर चल रहा 4K वीडियो रुकता क्यों नहीं?
+
+          यह कोई जादू नहीं, बल्कि कंप्यूटर साइंस और नेटवर्क इंजीनियरिंग का एक जासूसी केस है—जिसमें छिपे हैं 4 सुराग और 2 मास्टरमाइंड। इस वीडियो में हम पर्दे के पीछे चल रहे उस पूरे ऑर्केस्ट्रा को आसान विज़ुअल्स के ज़रिए समझेंगे: कैसे HLS और MPEG-DASH वीडियो को 2-सेकंड की ईंटों में काटते हैं, कैसे आपके फोन की अदृश्य बफ़र टंकी काम करती है, कैसे Adaptive Bitrate ऑटो-पायलट हर 2 सेकंड में वीडियो बचाता है, और कैसे CDN Edge Servers का O(1) LRU Cache माइक्रोसेकंड में डेटा तैयार रखता है।
+
+          Chapters:
+          00:00 — Scene 1: हुक — सुरंग का रहस्य
+          00:50 — Scene 2: 2 GB MP4 फ़ाइल का झूठ और 3 तबाहियाँ
+          01:53 — Scene 3: सुराग 1 — कैंची और ईंटों की दीवार (HLS & MPEG-DASH)
+          02:45 — Scene 4: सुराग 2 — अदृश्य पानी की टंकी (Buffer)
+          03:55 — Scene 5: मास्टरमाइंड 1 — Adaptive Bitrate ऑटो-पायलट
+          04:55 — Scene 6: सुराग 3 — प्रकाश की रफ़्तार और CDN Edge Servers
+          06:00 — Scene 7: मास्टरमाइंड 2 — शेल्फ़ का बेरहम नियम (LRU Cache)
+          07:03 — Scene 8: सुराग 4 — गुप्त हथियार: Hash Map + Doubly Linked List O(1)
+          07:55 — Scene 9: फ़िनाले — आख़िरी ट्विस्ट (Engineering Victory)
+
+          #VideoBuffering #SystemDesign #HindiExplainer #CDN #AdaptiveBitrate #LRUCache #ComputerScienceHindi #TechExplained""",
+              },
+              {
+                  "key": "Fourier_Series_Epicycles",
+                  "publish_at": "2026-12-22T09:30:00Z",  # 22 Dec 2026, 3:00 PM IST
+                  "topic_folder_id": "1aQdFWRjNaWIVn-rdZfYmSnmGtmV7OUqf",
+                  "done_name": "[DONE] Fourier_Series_Epicycles",
+                  "video_file_id": "1icSWfee_XDx9u-3PMl2TSw3j3TUe9dDl",
+                  "video_filename": "Fourier_Series_Epicycles_v2_FINAL.mp4",
+                  "thumb_file_id": "17ms4exWG5W8XdUZ0aZiiOU4ggd7nrFuP",
+                  "title": "सिर्फ घूमते गोलों से कोई भी तस्वीर कैसे बनती है? | Fourier Series & Epicycles Explained",
+                  "description": """1807 में पेरिस में जोसेफ़ फ़ूरिये ने एक ऐसा विचार रखा था जिसे उस दौर के बड़े वैज्ञानिकों ने नामुमकिन कहा—सिर्फ घूमते हुए गोलों (Epicycles) और सीधी लहरों को जोड़कर दुनिया की कोई भी आकृति, आवाज़ या तस्वीर बनाई जा सकती है।
+
+          इस वीडियो में हम साफ़ विज़ुअल गणित से समझेंगे:
+          - एक घूमते सर्कल से साइन वेव कैसे बनती है
+          - गोल सर्कलों से नुकीली स्क्वायर वेव कैसे तैयार होती है
+          - Discrete Fourier Transform (DFT) किसी भी तस्वीर के सही सर्कल कैसे ढूँढता है
+          - यही गणित MP3, JPEG और पूरे डिजिटल वर्ल्ड को कैसे चलाता है
+
+          Chapters:
+          00:00 — सिर्फ़ घूमते गोलों से चेहरा कैसे बनता है? (Suspense Hook)
+          00:46 — 1807: Joseph Fourier, Lagrange की आपत्ति & 1822 की किताब
+          01:51 — एक सर्कल = एक साइन वेव
+          02:30 — गोल सर्कलों से चौकोर Square Wave
+          03:17 — 2D Complex Plane और Epicycles
+          03:59 — Discrete Fourier Transform (DFT)
+          04:46 — 5 → 20 → 50 → 150 → 750 गोले: पूरा चेहरा रिवील
+          05:23 — MP3, JPEG और आज की डिजिटल दुनिया
+
+          Sources & Credits:
+          - Historical Reference: Joseph Fourier (1807 Paper & 1822 Théorie analytique de la chaleur)
+          - Portraits: Wikimedia Commons (Public Domain)
+
+          #FourierSeries #Epicycles #MathVisualization #DiscreteFourierTransform #ManimHindi #VisualMath #HindiExplainer""",
+              },
+              {
+                  "key": "Coin_Rotation_Paradox",
+                  "publish_at": "2026-12-23T09:30:00Z",  # 23 Dec 2026, 3:00 PM IST
+                  "topic_folder_id": "1uBUerjCTBwyMo3R5R-XCWZT8g4pAriAK",
+                  "done_name": "[DONE] Coin_Rotation_Paradox",
+                  "video_file_id": "1ylxDwbNxMuEemJWIGvgdBo-1nwIjl6EE",
+                  "video_filename": "Sikke_Ki_Paheli_Final.mp4",
+                  "thumb_file_id": "1P5xqouRc8MQVg_JXBBRTiVg9QyFZ2V7b",
+                  "title": "एक सिक्का दूसरे के चारों ओर 2 चक्कर क्यों लगाता है? | The Coin Rotation Paradox Explained",
+                  "description": """1982 के SAT गणित के पेपर में एक ऐसा सवाल आया था, जिसमें 3 लाख छात्रों के साथ-साथ पेपर बनाने वाले भी गलत साबित हो गए थे। अगर दो बराबर सिक्कों में से एक को दूसरे के चारों ओर बिना फिसले घुमाया जाए, तो वह 1 नहीं बल्कि 2 पूरे चक्कर क्यों लगाता है?
+
+          इस वीडियो में हम बिल्कुल साफ़ विज़ुअल गणित से समझेंगे:
+          - 1982 SAT के उस ऐतिहासिक सवाल की असली कहानी
+          - Center Path Proof और Flat Track vs Curved Loop Proof
+          - बड़ा सिक्का बनाम छोटा सिक्का (R/r + 1 और अंदर घुमाने पर R/r - 1)
+          - पृथ्वी साल में 365 नहीं, बल्कि 366.25 बार क्यों घूमती है (Sidereal Day vs Solar Day)
+
+          #CoinRotationParadox #MathParadox #HindiExplainer #VisualMath #SiderealDay #SATMath #ManimHindi""",
+              },
+          ]
+
+          def prepare_thumbnail(src_path, out_path):
+              """Ensure thumbnail is under YouTube's 2MB limit."""
+              if os.path.getsize(src_path) <= 1_900_000:
+                  return src_path
+              img = Image.open(src_path).convert("RGB")
+              img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+              for quality in (92, 85, 78, 70):
+                  img.save(out_path, "JPEG", quality=quality, optimize=True)
+                  if os.path.getsize(out_path) <= 1_900_000:
+                      print(f"  Compressed thumbnail to {os.path.getsize(out_path)} bytes (JPEG q={quality})")
+                      return out_path
+              return out_path
+
+          def upload_scheduled(youtube, video_path, title, description, publish_at):
+              """Upload video as private scheduled to publish at publish_at (RFC3339 UTC)."""
+              body = {
+                  "snippet": {
+                      "title": title,
+                      "description": description,
+                      "categoryId": "27",
+                  },
+                  "status": {
+                      "privacyStatus": "private",
+                      "publishAt": publish_at,
+                      "selfDeclaredMadeForKids": False,
+                  },
+              }
+              media = MediaFileUpload(video_path, chunksize=10 * 1024 * 1024, resumable=True)
+              request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+              response = None
+              while response is None:
+                  status, response = request.next_chunk()
+                  if status:
+                      print(f"    Upload progress: {int(status.progress() * 100)}%")
+              return response["id"]
+
+          creds = upload.get_credentials()
+          drive = upload.build("drive", "v3", credentials=creds)
+          youtube = upload.build("youtube", "v3", credentials=creds)
+
+          for item in VIDEOS:
+              print(f"\n=== Processing {item['key']} ===")
+              existing = upload.list_children(drive, item["topic_folder_id"])
+              if upload.find_file_by_name(existing, "uploaded.txt"):
+                  print(f"  [SKIP] uploaded.txt already exists in {item['key']}")
+                  continue
+
+              title = item["title"].replace("<", "").replace(">", "")[:100]
+              desc = "\n".join(line.strip() for line in item["description"].splitlines()).strip()
+              desc = desc.replace("<", "").replace(">", "")[:5000]
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  vpath = os.path.join(tmp, item["video_filename"])
+                  raw_tpath = os.path.join(tmp, "thumb_raw.png")
+                  opt_tpath = os.path.join(tmp, "thumb_opt.jpg")
+
+                  print(f"  Downloading video {item['video_filename']}...")
+                  upload.download_drive_file(drive, item["video_file_id"], vpath)
+
+                  print("  Downloading thumbnail...")
+                  upload.download_drive_file(drive, item["thumb_file_id"], raw_tpath)
+                  final_tpath = prepare_thumbnail(raw_tpath, opt_tpath)
+
+                  print(f"  Uploading to YouTube (private, scheduled {item['publish_at']}): {title}")
+                  yt_id = upload_scheduled(youtube, vpath, title, desc, item["publish_at"])
+                  print(f"  YOUTUBE_URL[{item['key']}]=https://youtu.be/{yt_id}")
+
+                  try:
+                      youtube.thumbnails().set(
+                          videoId=yt_id,
+                          media_body=MediaFileUpload(final_tpath),
+                      ).execute()
+                      print(f"  THUMBNAIL_OK[{item['key']}]=true")
+                  except HttpError as err:
+                      print(f"  THUMBNAIL_WARNING[{item['key']}]={err.resp.status}: {err}")
+
+              upload.create_uploaded_marker(drive, item["topic_folder_id"], yt_id)
+              drive.files().update(
+                  fileId=item["topic_folder_id"],
+                  body={"name": item["done_name"]},
+                  supportsAllDrives=True,
+              ).execute()
+              print(f"  MARKED_DONE[{item['key']}]={item['done_name']}")
+          PY
