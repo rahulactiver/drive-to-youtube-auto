@@ -51,7 +51,7 @@ AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg")
 
 READY_FILENAME = "ready.txt"
 UPLOADED_FILENAME = "uploaded.txt"
-CODE_PACK_FILENAME = "code_pack.zip"
+CODE_PACK_FILENAMES = ("code_pack.zip", "stage2_code_pack.zip")
 METADATA_FILENAME = "metadata.txt"
 THUMBNAIL_NAMES = ("thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg")
 
@@ -335,10 +335,14 @@ def select_next_topic(accounts: list[AccountConfig]) -> Optional[SelectedTopic]:
                 log(f"  [SKIP] {account.label}/{topic_name}: no READY.txt.")
                 continue
 
-            code_pack = find_item_ci(topic_items, CODE_PACK_FILENAME, file_only=True)
+            code_pack = None
+            for zip_name in CODE_PACK_FILENAMES:
+                code_pack = find_item_ci(topic_items, zip_name, file_only=True)
+                if code_pack:
+                    break
             audio_folder = find_item_ci(topic_items, "audio", folder_only=True)
             if not code_pack:
-                log(f"  [SKIP] {account.label}/{topic_name}: READY.txt present but missing {CODE_PACK_FILENAME}.")
+                log(f"  [SKIP] {account.label}/{topic_name}: READY.txt present but missing {' / '.join(CODE_PACK_FILENAMES)}.")
                 continue
             if not audio_folder:
                 log(f"  [SKIP] {account.label}/{topic_name}: READY.txt present but missing audio/ folder.")
@@ -598,11 +602,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="render_job_") as tmp_str:
         tmp_dir = Path(tmp_str)
-        zip_path = tmp_dir / CODE_PACK_FILENAME
+        zip_name = selected.code_pack_file["name"]
+        zip_path = tmp_dir / zip_name
         work_dir = tmp_dir / "work"
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        log(f"Downloading {CODE_PACK_FILENAME} for {selected.topic_name}...")
+        log(f"Downloading {zip_name} for {selected.topic_name}...")
         download_file(selected.drive, selected.code_pack_file["id"], zip_path)
         safe_extract_zip(zip_path, work_dir)
 
