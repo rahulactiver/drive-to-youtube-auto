@@ -1,0 +1,124 @@
+name: Render & Schedule Drive Video (Docker, 1 Video/Run)
+
+on:
+  schedule:
+    # Morning Render Slot: 10:00 AM IST -> publishes Next Day 05:00 AM IST
+    - cron: "30 4 * * *"
+    # Evening Render Slot: 8:00 PM IST  -> publishes Next Day 03:00 PM IST
+    - cron: "30 14 * * *"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Publishing slot (determines Next Day publishAt IST time)"
+        required: false
+        type: choice
+        default: "morning_10am"
+        options:
+          - morning_10am
+          - evening_8pm
+      force_account:
+        description: "Which Drive account to scan"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - account1
+          - account2
+
+concurrency:
+  group: drive-render-upload
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  render-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine slot from trigger
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_EXPR: ${{ github.event.schedule }}
+          INPUT_SLOT: ${{ github.event.inputs.slot }}
+          INPUT_FORCE_ACCOUNT: ${{ github.event.inputs.force_account }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_SLOT" ]; then
+            SLOT="$INPUT_SLOT"
+          elif [ "$SCHEDULE_EXPR" = "30 4 * * *" ]; then
+            SLOT="morning_10am"
+          elif [ "$SCHEDULE_EXPR" = "30 14 * * *" ]; then
+            SLOT="evening_8pm"
+          else
+            SLOT="auto"
+          fi
+          FORCE="${INPUT_FORCE_ACCOUNT:-auto}"
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "force_account=$FORCE" >> "$GITHUB_OUTPUT"
+          echo "Resolved slot=$SLOT, force_account=$FORCE"
+
+      - name: Lowercase GHCR image name
+        id: img
+        run: |
+          IMAGE="ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/manim-render-pipeline:latest"
+          echo "name=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & cache locked Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.img.outputs.name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run orchestrator container (1 video max)
+        env:
+          ACCOUNT1_OUTPUT_FOLDER_ID: ${{ secrets.ACCOUNT1_OUTPUT_FOLDER_ID }}
+          ACCOUNT1_DRIVE_CREDENTIALS: ${{ secrets.ACCOUNT1_DRIVE_CREDENTIALS }}
+          ACCOUNT2_OUTPUT_FOLDER_ID: ${{ secrets.ACCOUNT2_OUTPUT_FOLDER_ID }}
+          ACCOUNT2_DRIVE_CREDENTIALS: ${{ secrets.ACCOUNT2_DRIVE_CREDENTIALS }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          SAVE_VIDEO_TO_DRIVE: ${{ vars.SAVE_VIDEO_TO_DRIVE || 'true' }}
+          RUN_SLOT: ${{ steps.meta.outputs.slot }}
+          FORCE_ACCOUNT: ${{ steps.meta.outputs.force_account }}
+        run: |
+          docker run --rm \
+            -e ACCOUNT1_OUTPUT_FOLDER_ID \
+            -e ACCOUNT1_DRIVE_CREDENTIALS \
+            -e ACCOUNT2_OUTPUT_FOLDER_ID \
+            -e ACCOUNT2_DRIVE_CREDENTIALS \
+            -e YOUTUBE_CLIENT_ID \
+            -e YOUTUBE_CLIENT_SECRET \
+            -e YOUTUBE_REFRESH_TOKEN \
+            -e GOOGLE_CLIENT_ID \
+            -e GOOGLE_CLIENT_SECRET \
+            -e GOOGLE_REFRESH_TOKEN \
+            -e SAVE_VIDEO_TO_DRIVE \
+            -e RUN_SLOT \
+            -e FORCE_ACCOUNT \
+            "${{ steps.img.outputs.name }}"

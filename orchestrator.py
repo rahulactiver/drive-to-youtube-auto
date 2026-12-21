@@ -1,0 +1,620 @@
+"""Production-grade, idempotent Dual-Drive -> Docker Render -> YouTube Scheduler.
+
+Reads ALL account configuration from environment variables (GitHub Secrets/Variables):
+  - ACCOUNT1_OUTPUT_FOLDER_ID
+  - ACCOUNT1_DRIVE_CREDENTIALS   (OAuth2 authorized-user JSON or Service Account JSON)
+  - ACCOUNT2_OUTPUT_FOLDER_ID
+  - ACCOUNT2_DRIVE_CREDENTIALS   (OAuth2 authorized-user JSON or Service Account JSON)
+  - YOUTUBE_CLIENT_ID / GOOGLE_CLIENT_ID
+  - YOUTUBE_CLIENT_SECRET / GOOGLE_CLIENT_SECRET
+  - YOUTUBE_REFRESH_TOKEN / GOOGLE_REFRESH_TOKEN
+  - RUN_SLOT                     ('morning_10am' | 'evening_8pm' | 'auto')
+  - FORCE_ACCOUNT                ('auto' | 'account1' | 'account2')
+  - SAVE_VIDEO_TO_DRIVE          ('true' | 'false', default 'true')
+
+Publishing slot mapping (IST = UTC + 5:30):
+  - morning_10am -> Next Day 05:00 AM IST (privacyStatus='private', publishAt ISO UTC 'Z')
+  - evening_8pm  -> Next Day 03:00 PM IST (privacyStatus='private', publishAt ISO UTC 'Z')
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional, Tuple
+
+from google.auth.transport.requests import Request
+from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+
+IST = timezone(timedelta(hours=5, minutes=30))
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+GDOC_MIME = "application/vnd.google-apps.document"
+AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg")
+
+READY_FILENAME = "ready.txt"
+UPLOADED_FILENAME = "uploaded.txt"
+CODE_PACK_FILENAME = "code_pack.zip"
+METADATA_FILENAME = "metadata.txt"
+THUMBNAIL_NAMES = ("thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg")
+
+
+@dataclass(frozen=True)
+class AccountConfig:
+    label: str
+    folder_id: str
+    credentials_json: str
+
+
+@dataclass(frozen=True)
+class SelectedTopic:
+    account: AccountConfig
+    drive: object
+    topic_id: str
+    topic_name: str
+    topic_items: list[dict]
+    ready_file: dict
+    code_pack_file: dict
+    audio_folder: dict
+    metadata_file: Optional[dict]
+    thumbnail_file: Optional[dict]
+
+
+def log(msg: str) -> None:
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    print(f"[{now_ist}] {msg}", flush=True)
+
+
+def natural_sort_key(name: str) -> list:
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+def parse_rfc3339(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def resolve_slot(raw_slot: str) -> str:
+    slot = (raw_slot or "auto").strip().lower()
+    if slot in ("morning_10am", "evening_8pm"):
+        return slot
+    now_ist = datetime.now(IST)
+    return "morning_10am" if now_ist.hour < 15 else "evening_8pm"
+
+
+def compute_publish_at_utc(slot: str, now_ist: Optional[datetime] = None) -> Tuple[str, str]:
+    """Return (publishAt_utc_iso_Z, human_readable_ist)."""
+    ref = now_ist.astimezone(IST) if now_ist else datetime.now(IST)
+    tomorrow = (ref + timedelta(days=1)).date()
+    if slot == "morning_10am":
+        hour, minute = 5, 0
+    elif slot == "evening_8pm":
+        hour, minute = 15, 0
+    else:
+        raise ValueError(f"Unsupported RUN_SLOT: {slot}")
+
+    target_ist = datetime(tomorrow.year, tomorrow.month, tomorrow.day, hour, minute, tzinfo=IST)
+    target_utc = target_ist.astimezone(timezone.utc)
+    return target_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), target_ist.strftime("%Y-%m-%d %I:%M %p IST")
+
+
+def build_drive_service(raw_json: str):
+    """Build Google Drive v3 client from either OAuth2 user JSON or Service Account JSON."""
+    data = json.loads(raw_json)
+    if data.get("type") == "service_account":
+        creds = service_account.Credentials.from_service_account_info(data, scopes=DRIVE_SCOPES)
+    else:
+        client_id = data.get("client_id") or data.get("installed", {}).get("client_id") or data.get("web", {}).get("client_id")
+        client_secret = data.get("client_secret") or data.get("installed", {}).get("client_secret") or data.get("web", {}).get("client_secret")
+        refresh_token = data.get("refresh_token")
+        token_uri = data.get("token_uri", "https://oauth2.googleapis.com/token")
+        if not (client_id and client_secret and refresh_token):
+            raise ValueError("Drive OAuth JSON must contain client_id, client_secret, and refresh_token.")
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri=token_uri,
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=DRIVE_SCOPES,
+        )
+        creds.refresh(Request())
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def build_youtube_service():
+    """Build YouTube v3 client using YouTube secrets (with fallback to GOOGLE_* secrets)."""
+    client_id = os.environ.get("YOUTUBE_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID")
+    client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET") or os.environ.get("GOOGLE_CLIENT_SECRET")
+    refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN") or os.environ.get("GOOGLE_REFRESH_TOKEN")
+    if not (client_id and client_secret and refresh_token):
+        raise ValueError(
+            "Missing YouTube OAuth credentials. Set YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN "
+            "(or GOOGLE_CLIENT_ID/SECRET/REFRESH_TOKEN)."
+        )
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=YOUTUBE_SCOPES,
+    )
+    creds.refresh(Request())
+    return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+
+def execute_with_retry(req, label: str, max_retries: int = 4):
+    for attempt in range(max_retries + 1):
+        try:
+            return req.execute()
+        except HttpError as err:
+            if err.resp.status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                wait = 2 ** (attempt + 1)
+                log(f"Transient Drive/API HTTP {err.resp.status} during {label}; retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+        except ConnectionError:
+            if attempt < max_retries:
+                wait = 2 ** (attempt + 1)
+                log(f"Connection error during {label}; retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+
+
+def list_children(drive, parent_id: str, mime_type: Optional[str] = None) -> list[dict]:
+    query_parts = [f"'{parent_id}' in parents", "trashed = false"]
+    if mime_type:
+        query_parts.append(f"mimeType = '{mime_type}'")
+    query = " and ".join(query_parts)
+
+    items: list[dict] = []
+    page_token: Optional[str] = None
+    while True:
+        req = drive.files().list(
+            q=query,
+            fields="nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime)",
+            pageToken=page_token,
+            pageSize=100,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        resp = execute_with_retry(req, f"list_children({parent_id})")
+        items.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return items
+
+
+def find_item_ci(items: list[dict], name: str, folder_only: bool = False, file_only: bool = False) -> Optional[dict]:
+    target = name.strip().lower()
+    for item in items:
+        is_folder = item.get("mimeType") == FOLDER_MIME
+        if folder_only and not is_folder:
+            continue
+        if file_only and is_folder:
+            continue
+        if item["name"].strip().lower() == target:
+            return item
+    return None
+
+
+def download_file(drive, file_id: str, dest_path: Path) -> None:
+    req = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+    with open(dest_path, "wb") as fh:
+        downloader = MediaIoBaseDownload(fh, req, chunksize=10 * 1024 * 1024)
+        done = False
+        while not done:
+            status, done = downloader.next_chunk()
+            if status:
+                log(f"  Download {dest_path.name}: {int(status.progress() * 100)}%")
+
+
+def read_text_file(drive, file_item: dict) -> str:
+    buf = io.BytesIO()
+    if file_item.get("mimeType") == GDOC_MIME:
+        req = drive.files().export_media(fileId=file_item["id"], mimeType="text/plain")
+    else:
+        req = drive.files().get_media(fileId=file_item["id"], supportsAllDrives=True)
+    downloader = MediaIoBaseDownload(buf, req)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    return buf.getvalue().decode("utf-8", errors="replace").strip()
+
+
+def parse_metadata(raw_text: str, fallback_title: str) -> Tuple[str, str]:
+    """Parse exact 'Title:' / 'Description:' format from metadata.txt."""
+    lines = [line.rstrip() for line in raw_text.splitlines()]
+    non_empty = [line for line in lines if line.strip()]
+    if not non_empty:
+        return fallback_title[:100], ""
+
+    first = non_empty[0].strip()
+    title = first.split(":", 1)[1].strip() if first.lower().startswith("title:") else first
+    title = (title or fallback_title).replace("<", "").replace(">", "")
+
+    idx = lines.index(non_empty[0])
+    rest = "\n".join(lines[idx + 1 :]).strip()
+    if rest.lower().startswith("description:"):
+        rest = rest.split(":", 1)[1].strip()
+    rest = rest.replace("<", "").replace(">", "")
+
+    return title[:100], rest[:5000]
+
+
+def load_accounts(force_account: str) -> list[AccountConfig]:
+    accounts: list[AccountConfig] = []
+    for idx in (1, 2):
+        folder_id = os.environ.get(f"ACCOUNT{idx}_OUTPUT_FOLDER_ID", "").strip()
+        creds_json = os.environ.get(f"ACCOUNT{idx}_DRIVE_CREDENTIALS", "").strip()
+        if folder_id and creds_json:
+            accounts.append(AccountConfig(label=f"account{idx}", folder_id=folder_id, credentials_json=creds_json))
+        elif folder_id or creds_json:
+            log(f"[WARN] account{idx} is only partially configured (missing folder ID or credentials); skipping.")
+
+    force = (force_account or "auto").strip().lower()
+    if force in ("account1", "account2"):
+        accounts = [a for a in accounts if a.label == force]
+    return accounts
+
+
+def select_next_topic(accounts: list[AccountConfig]) -> Optional[SelectedTopic]:
+    """Scan accounts in order (account1 -> account2); pick oldest READY.txt without uploaded.txt."""
+    for account in accounts:
+        log(f"Scanning {account.label} output folder ({account.folder_id})...")
+        drive = build_drive_service(account.credentials_json)
+        topic_folders = list_children(drive, account.folder_id, mime_type=FOLDER_MIME)
+
+        candidates: list[Tuple[datetime, SelectedTopic]] = []
+        for folder in topic_folders:
+            topic_name = folder["name"]
+            topic_items = list_children(drive, folder["id"])
+
+            if find_item_ci(topic_items, UPLOADED_FILENAME, file_only=True):
+                log(f"  [SKIP] {account.label}/{topic_name}: uploaded.txt already exists.")
+                continue
+
+            ready_file = find_item_ci(topic_items, READY_FILENAME, file_only=True)
+            if not ready_file:
+                log(f"  [SKIP] {account.label}/{topic_name}: no READY.txt.")
+                continue
+
+            code_pack = find_item_ci(topic_items, CODE_PACK_FILENAME, file_only=True)
+            audio_folder = find_item_ci(topic_items, "audio", folder_only=True)
+            if not code_pack:
+                log(f"  [SKIP] {account.label}/{topic_name}: READY.txt present but missing {CODE_PACK_FILENAME}.")
+                continue
+            if not audio_folder:
+                log(f"  [SKIP] {account.label}/{topic_name}: READY.txt present but missing audio/ folder.")
+                continue
+
+            metadata_file = find_item_ci(topic_items, METADATA_FILENAME, file_only=True)
+            thumb_file = None
+            for tname in THUMBNAIL_NAMES:
+                thumb_file = find_item_ci(topic_items, tname, file_only=True)
+                if thumb_file:
+                    break
+
+            ready_ts_raw = ready_file.get("createdTime") or ready_file.get("modifiedTime") or "1970-01-01T00:00:00Z"
+            ready_dt = parse_rfc3339(ready_ts_raw)
+            candidates.append(
+                (
+                    ready_dt,
+                    SelectedTopic(
+                        account=account,
+                        drive=drive,
+                        topic_id=folder["id"],
+                        topic_name=topic_name,
+                        topic_items=topic_items,
+                        ready_file=ready_file,
+                        code_pack_file=code_pack,
+                        audio_folder=audio_folder,
+                        metadata_file=metadata_file,
+                        thumbnail_file=thumb_file,
+                    ),
+                )
+            )
+
+        if candidates:
+            candidates.sort(key=lambda pair: pair[0])
+            chosen_dt, chosen = candidates[0]
+            log(f"Selected {chosen.account.label}/{chosen.topic_name} (oldest READY.txt: {chosen_dt.isoformat()})")
+            return chosen
+
+    return None
+
+
+def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Safely extract zip archive, preventing Zip-Slip path traversal."""
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (dest_dir / member.filename).resolve()
+            if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
+                raise RuntimeError(f"Blocked unsafe zip entry path: {member.filename}")
+        zf.extractall(dest_dir)
+
+
+def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
+    """Download single master_audio.m4a or concatenate 2+ parts into work_dir/master_audio.m4a."""
+    items = list_children(drive, audio_folder_id)
+    audio_files = sorted(
+        [
+            f for f in items
+            if f.get("mimeType") != FOLDER_MIME
+            and (f.get("mimeType", "").startswith("audio/") or f["name"].lower().endswith(AUDIO_EXTENSIONS))
+        ],
+        key=lambda f: natural_sort_key(f["name"]),
+    )
+    if not audio_files:
+        raise RuntimeError("No audio files found inside audio/ folder.")
+
+    master_out = work_dir / "master_audio.m4a"
+    if len(audio_files) == 1:
+        single = audio_files[0]
+        local_single = work_dir / f"raw_{single['name']}"
+        log(f"Downloading single audio: {single['name']}")
+        download_file(drive, single["id"], local_single)
+        if local_single.suffix.lower() == ".m4a":
+            shutil.move(str(local_single), str(master_out))
+        else:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(local_single), "-c:a", "aac", "-b:a", "192k", str(master_out)],
+                check=True,
+            )
+            local_single.unlink(missing_ok=True)
+        return master_out
+
+    log(f"Downloading & concatenating {len(audio_files)} audio parts into master_audio.m4a...")
+    part_paths: list[Path] = []
+    for idx, af in enumerate(audio_files):
+        local_part = work_dir / f"audio_part_{idx:02d}{Path(af['name']).suffix or '.m4a'}"
+        download_file(drive, af["id"], local_part)
+        part_paths.append(local_part)
+
+    inputs: list[str] = []
+    filter_refs: list[str] = []
+    for idx, part in enumerate(part_paths):
+        inputs.extend(["-i", str(part)])
+        filter_refs.append(f"[{idx}:a:0]")
+    filter_complex = f"{''.join(filter_refs)}concat=n={len(part_paths)}:v=0:a=1[aout]"
+    subprocess.run(
+        ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", str(master_out)],
+        check=True,
+    )
+    for part in part_paths:
+        part.unlink(missing_ok=True)
+    return master_out
+
+
+def verify_video_with_ffprobe(video_path: Path) -> None:
+    """Ensure video.mp4 is valid, has both video and audio streams, and log A/V drift."""
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        raise RuntimeError("render_all.py did not produce a non-empty video.mp4.")
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate,duration",
+            "-show_entries", "format=duration,size",
+            "-of", "json",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(probe.stdout)
+    streams = data.get("streams", [])
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_streams:
+        raise RuntimeError("video.mp4 has no video stream.")
+    if not a_streams:
+        raise RuntimeError("video.mp4 has no audio stream.")
+
+    fmt_dur = float(data.get("format", {}).get("duration", 0.0))
+    v_dur = float(v_streams[0].get("duration") or fmt_dur)
+    a_dur = float(a_streams[0].get("duration") or fmt_dur)
+    drift_ms = abs(v_dur - a_dur) * 1000.0
+    size_mb = video_path.stat().st_size / (1024 * 1024)
+    log(
+        f"Verified video.mp4: {size_mb:.2f} MB | {v_streams[0].get('width')}x{v_streams[0].get('height')} "
+        f"| V={v_dur:.3f}s A={a_dur:.3f}s | drift={drift_ms:.1f} ms"
+    )
+
+
+def ensure_drive_subfolder(drive, parent_id: str, name: str) -> str:
+    items = list_children(drive, parent_id, mime_type=FOLDER_MIME)
+    existing = find_item_ci(items, name, folder_only=True)
+    if existing:
+        return existing["id"]
+    req = drive.files().create(
+        body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+        fields="id",
+        supportsAllDrives=True,
+    )
+    return execute_with_retry(req, f"ensure_drive_subfolder({name})")["id"]
+
+
+def upload_final_video_to_drive(drive, topic_id: str, video_path: Path, filename: str) -> None:
+    final_id = ensure_drive_subfolder(drive, topic_id, "final_video")
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=10 * 1024 * 1024, resumable=True)
+    req = drive.files().create(
+        body={"name": filename, "parents": [final_id]},
+        media_body=media,
+        fields="id",
+        supportsAllDrives=True,
+    )
+    execute_with_retry(req, f"save_video_to_drive({filename})")
+    log(f"Saved rendered video to Drive: final_video/{filename}")
+
+
+def upload_to_youtube(youtube, video_path: Path, title: str, description: str, publish_at_utc: str) -> str:
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "categoryId": "27",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "publishAt": publish_at_utc,
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=10 * 1024 * 1024, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
+    response = None
+    retries = 0
+    while response is None:
+        try:
+            status, response = req.next_chunk()
+            if status:
+                log(f"  YouTube upload progress: {int(status.progress() * 100)}%")
+        except HttpError as err:
+            if err.resp.status in (500, 502, 503, 504) and retries < 5:
+                retries += 1
+                wait = 2 ** retries
+                log(f"  Transient YouTube HTTP {err.resp.status}; retrying in {wait}s...")
+                time.sleep(wait)
+            else:
+                raise
+        except ConnectionError:
+            if retries < 5:
+                retries += 1
+                wait = 2 ** retries
+                log(f"  YouTube connection error; retrying in {wait}s...")
+                time.sleep(wait)
+            else:
+                raise
+    return response["id"]
+
+
+def create_uploaded_marker(drive, topic_id: str, youtube_id: str, publish_at_utc: str, slot: str) -> None:
+    content = f"https://youtu.be/{youtube_id}\nslot={slot}\npublishAt={publish_at_utc}\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+        tmp.write(content)
+        tmp_path = Path(tmp.name)
+    try:
+        req = drive.files().create(
+            body={"name": UPLOADED_FILENAME, "parents": [topic_id]},
+            media_body=MediaFileUpload(str(tmp_path), mimetype="text/plain"),
+            fields="id",
+            supportsAllDrives=True,
+        )
+        execute_with_retry(req, "create_uploaded_marker")
+        log(f"Created uploaded.txt in topic {topic_id}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    slot = resolve_slot(os.environ.get("RUN_SLOT", "auto"))
+    force_account = os.environ.get("FORCE_ACCOUNT", "auto")
+    save_to_drive = os.environ.get("SAVE_VIDEO_TO_DRIVE", "true").strip().lower() == "true"
+    publish_at_utc, publish_at_ist = compute_publish_at_utc(slot)
+
+    log(f"Starting run | slot={slot} | force_account={force_account} | target publishAt={publish_at_ist} ({publish_at_utc})")
+
+    accounts = load_accounts(force_account)
+    if not accounts:
+        log("No configured Drive accounts matched FORCE_ACCOUNT. Exiting cleanly.")
+        return 0
+
+    selected = select_next_topic(accounts)
+    if not selected:
+        log("No ready topics found in either account.")
+        return 0
+
+    fallback_title = selected.topic_name.replace("_", " ").strip()
+    if selected.metadata_file:
+        raw_meta = read_text_file(selected.drive, selected.metadata_file)
+        title, description = parse_metadata(raw_meta, fallback_title)
+    else:
+        title, description = fallback_title[:100], ""
+
+    youtube = build_youtube_service()
+
+    with tempfile.TemporaryDirectory(prefix="render_job_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        zip_path = tmp_dir / CODE_PACK_FILENAME
+        work_dir = tmp_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        log(f"Downloading {CODE_PACK_FILENAME} for {selected.topic_name}...")
+        download_file(selected.drive, selected.code_pack_file["id"], zip_path)
+        safe_extract_zip(zip_path, work_dir)
+
+        render_script = work_dir / "render_all.py"
+        if not render_script.exists():
+            # Handle case where zip wraps everything inside a single top-level directory
+            nested = list(work_dir.glob("*/render_all.py"))
+            if len(nested) == 1:
+                work_dir = nested[0].parent
+                render_script = nested[0]
+            else:
+                raise RuntimeError("code_pack.zip does not contain render_all.py.")
+
+        prepare_master_audio(selected.drive, selected.audio_folder["id"], work_dir)
+
+        log(f"Running render_all.py in {work_dir} (thumbnail.py is NEVER executed)...")
+        subprocess.run([sys.executable, str(render_script)], cwd=str(work_dir), check=True)
+
+        video_path = work_dir / "video.mp4"
+        verify_video_with_ffprobe(video_path)
+
+        if save_to_drive:
+            upload_final_video_to_drive(selected.drive, selected.topic_id, video_path, f"{selected.topic_name}.mp4")
+
+        log(f"Uploading to YouTube (private, publishAt={publish_at_ist}): {title}")
+        yt_id = upload_to_youtube(youtube, video_path, title, description, publish_at_utc)
+        log(f"YOUTUBE_URL=https://youtu.be/{yt_id}")
+
+        if selected.thumbnail_file:
+            thumb_ext = Path(selected.thumbnail_file["name"]).suffix or ".png"
+            thumb_path = tmp_dir / f"thumbnail{thumb_ext}"
+            log(f"Downloading ready thumbnail ({selected.thumbnail_file['name']}) and uploading as-is...")
+            download_file(selected.drive, selected.thumbnail_file["id"], thumb_path)
+            if thumb_path.stat().st_size > 2 * 1024 * 1024:
+                log(f"[WARN] thumbnail exceeds 2MB ({thumb_path.stat().st_size} bytes); uploading as-is may be rejected by YouTube.")
+            try:
+                youtube.thumbnails().set(
+                    videoId=yt_id,
+                    media_body=MediaFileUpload(str(thumb_path)),
+                ).execute()
+                log("THUMBNAIL_OK=true")
+            except HttpError as err:
+                log(f"THUMBNAIL_WARNING={err.resp.status}: {err}")
+        else:
+            log("[WARN] No thumbnail.png found in topic folder.")
+
+    create_uploaded_marker(selected.drive, selected.topic_id, yt_id, publish_at_utc, slot)
+    log(f"SUCCESS: {selected.account.label}/{selected.topic_name} -> https://youtu.be/{yt_id} (scheduled {publish_at_ist})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
