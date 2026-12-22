@@ -54,6 +54,7 @@ UPLOADED_FILENAME = "uploaded.txt"
 SCHEDULE_LOG_FILENAME = "schedule_log.json"
 PUBLISH_SLOTS_IST = ((5, 0), (15, 0))  # 2 videos/day: 05:00 AM IST and 03:00 PM IST
 CODE_PACK_FILENAMES = ("code_pack.zip", "stage2_code_pack.zip")
+RENDER_OUTPUT_FILENAMES = ("video.mp4", "final_video.mp4", "output.mp4")
 METADATA_FILENAME = "metadata.txt"
 THUMBNAIL_NAMES = ("thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg")
 
@@ -537,11 +538,8 @@ def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
     return master_out
 
 
-def verify_video_with_ffprobe(video_path: Path) -> None:
-    """Ensure video.mp4 is valid, has both video and audio streams, and log A/V drift."""
-    if not video_path.exists() or video_path.stat().st_size == 0:
-        raise RuntimeError("render_all.py did not produce a non-empty video.mp4.")
-
+def probe_media_streams(video_path: Path) -> dict:
+    """Return parsed ffprobe JSON for streams and format."""
     probe = subprocess.run(
         [
             "ffprobe",
@@ -555,14 +553,118 @@ def verify_video_with_ffprobe(video_path: Path) -> None:
         text=True,
         check=True,
     )
-    data = json.loads(probe.stdout)
+    return json.loads(probe.stdout)
+
+
+def find_rendered_video(work_dir: Path) -> Path:
+    """Locate the video produced by render_all.py (video.mp4, final_video.mp4, etc.)."""
+    for name in RENDER_OUTPUT_FILENAMES:
+        candidate = work_dir / name
+        if candidate.exists() and candidate.stat().st_size > 0:
+            if name != "video.mp4":
+                log(f"render_all.py produced {name} instead of video.mp4; using {name}.")
+            return candidate
+
+    mp4s = [
+        p for p in work_dir.glob("*.mp4")
+        if p.is_file() and p.stat().st_size > 0
+    ]
+    if mp4s:
+        mp4s.sort(key=lambda p: p.stat().st_size, reverse=True)
+        chosen = mp4s[0]
+        log(f"render_all.py produced {chosen.name} instead of video.mp4; using {chosen.name}.")
+        return chosen
+
+    entries = sorted(p.name for p in work_dir.iterdir()) if work_dir.exists() else []
+    raise RuntimeError(f"render_all.py did not produce a non-empty MP4 file. Contents: {entries}")
+
+
+def ensure_video_has_audio(video_path: Path, master_audio_path: Path, target_path: Path) -> Path:
+    """If render_all.py output is video-only, mux master_audio.m4a into target_path."""
+    data = probe_media_streams(video_path)
     streams = data.get("streams", [])
     v_streams = [s for s in streams if s.get("codec_type") == "video"]
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
     if not v_streams:
-        raise RuntimeError("video.mp4 has no video stream.")
+        raise RuntimeError(f"{video_path.name} has no video stream.")
+    if a_streams:
+        return video_path
+
+    if not master_audio_path.exists() or master_audio_path.stat().st_size == 0:
+        raise RuntimeError(f"{video_path.name} has no audio stream and master_audio.m4a is missing.")
+
+    log(f"{video_path.name} has no audio stream; muxing {master_audio_path.name} into {target_path.name}...")
+    tmp_out = target_path.with_name(f".mux_{target_path.name}")
+    try:
+        audio_info = probe_media_streams(master_audio_path)
+        audio_streams = [s for s in audio_info.get("streams", []) if s.get("codec_type") == "audio"]
+        audio_codec = audio_streams[0].get("codec_name", "") if audio_streams else ""
+        if audio_codec == "aac":
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", str(video_path),
+                "-i", str(master_audio_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                str(tmp_out),
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                log("Direct AAC copy failed; re-encoding audio to AAC 192k...")
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-i", str(video_path),
+                        "-i", str(master_audio_path),
+                        "-map", "0:v:0",
+                        "-map", "1:a:0",
+                        "-c:v", "copy",
+                        "-c:a", "aac",
+                        "-b:a", "192k",
+                        "-movflags", "+faststart",
+                        str(tmp_out),
+                    ],
+                    check=True,
+                )
+        else:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(video_path),
+                    "-i", str(master_audio_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    str(tmp_out),
+                ],
+                check=True,
+            )
+        tmp_out.replace(target_path)
+        return target_path
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
+def verify_video_with_ffprobe(video_path: Path) -> None:
+    """Ensure video.mp4 is valid, has both video and audio streams, and log A/V drift."""
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        raise RuntimeError(f"render_all.py did not produce a non-empty {video_path.name}.")
+
+    data = probe_media_streams(video_path)
+    streams = data.get("streams", [])
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_streams:
+        raise RuntimeError(f"{video_path.name} has no video stream.")
     if not a_streams:
-        raise RuntimeError("video.mp4 has no audio stream.")
+        raise RuntimeError(f"{video_path.name} has no audio stream.")
 
     fmt_dur = float(data.get("format", {}).get("duration", 0.0))
     v_dur = float(v_streams[0].get("duration") or fmt_dur)
@@ -570,7 +672,7 @@ def verify_video_with_ffprobe(video_path: Path) -> None:
     drift_ms = abs(v_dur - a_dur) * 1000.0
     size_mb = video_path.stat().st_size / (1024 * 1024)
     log(
-        f"Verified video.mp4: {size_mb:.2f} MB | {v_streams[0].get('width')}x{v_streams[0].get('height')} "
+        f"Verified {video_path.name}: {size_mb:.2f} MB | {v_streams[0].get('width')}x{v_streams[0].get('height')} "
         f"| V={v_dur:.3f}s A={a_dur:.3f}s | drift={drift_ms:.1f} ms"
     )
 
@@ -732,12 +834,13 @@ def main() -> int:
             else:
                 raise RuntimeError("code_pack.zip does not contain render_all.py.")
 
-        prepare_master_audio(selected.drive, selected.audio_folder["id"], work_dir)
+        master_audio_path = prepare_master_audio(selected.drive, selected.audio_folder["id"], work_dir)
 
         log(f"Running render_all.py in {work_dir} (thumbnail.py is NEVER executed)...")
         subprocess.run([sys.executable, str(render_script)], cwd=str(work_dir), check=True)
 
-        video_path = work_dir / "video.mp4"
+        rendered_path = find_rendered_video(work_dir)
+        video_path = ensure_video_has_audio(rendered_path, master_audio_path, work_dir / "video.mp4")
         verify_video_with_ffprobe(video_path)
 
         log(f"Uploading to YouTube (private, publishAt={publish_at_ist}): {title}")
