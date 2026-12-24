@@ -484,8 +484,43 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         zf.extractall(dest_dir)
 
 
+def _link_or_copy(src: Path, dest: Path) -> None:
+    """Expose src at dest using a hardlink (falling back to copy) without duplicating disk usage."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        try:
+            if os.path.samefile(src, dest):
+                return
+        except OSError:
+            pass
+        dest.unlink(missing_ok=True)
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+
+
+def _mirror_audio_locations(master_out: Path, work_dir: Path, extra_names: list[str] | None = None) -> None:
+    """Ensure master_audio.m4a is available at both work_dir/ and work_dir/audio/."""
+    audio_dir = work_dir / "audio"
+    _link_or_copy(master_out, audio_dir / "master_audio.m4a")
+    for raw_name in extra_names or []:
+        safe_name = Path(raw_name).name
+        if not safe_name or safe_name.lower() == "master_audio.m4a":
+            continue
+        if Path(safe_name).suffix.lower() != ".m4a":
+            continue
+        _link_or_copy(master_out, work_dir / safe_name)
+        _link_or_copy(master_out, audio_dir / safe_name)
+    log("Audio ready at master_audio.m4a and audio/master_audio.m4a")
+
+
 def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
-    """Download single master_audio.m4a or concatenate 2+ parts into work_dir/master_audio.m4a."""
+    """Download single master_audio.m4a or concatenate 2+ parts into work_dir/master_audio.m4a.
+
+    Also mirrors the result to work_dir/audio/master_audio.m4a so render_all.py scripts
+    referencing either 'master_audio.m4a' or 'audio/master_audio.m4a' always succeed.
+    """
     items = list_children(drive, audio_folder_id)
     audio_files = sorted(
         [
@@ -512,6 +547,7 @@ def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
                 check=True,
             )
             local_single.unlink(missing_ok=True)
+        _mirror_audio_locations(master_out, work_dir, extra_names=[single["name"]])
         return master_out
 
     log(f"Downloading & concatenating {len(audio_files)} audio parts into master_audio.m4a...")
@@ -535,6 +571,7 @@ def prepare_master_audio(drive, audio_folder_id: str, work_dir: Path) -> Path:
     )
     for part in part_paths:
         part.unlink(missing_ok=True)
+    _mirror_audio_locations(master_out, work_dir)
     return master_out
 
 
